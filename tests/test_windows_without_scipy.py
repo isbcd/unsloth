@@ -1,3 +1,19 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """Studio on Windows is installed without SciPy, scikit-learn, Numba and librosa. The stand-ins for the packages that
 import them give the numbers of the real ones, and what does without them never notices."""
 
@@ -47,7 +63,9 @@ def stand_ins():
 
 
 def test_only_windows_gets_them(stand_ins, monkeypatch):
-    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    # Without the finder that an earlier `import unsloth` left on Windows.
+    others = [f for f in sys.meta_path if not getattr(f, "unsloth_without_scipy", False)]
+    monkeypatch.setattr(sys, "meta_path", others)
     monkeypatch.setattr(sys, "platform", "linux")
     assert not stand_ins.install()
     monkeypatch.setattr(sys, "platform", "win32")
@@ -55,6 +73,13 @@ def test_only_windows_gets_them(stand_ins, monkeypatch):
     assert stand_ins.install()
     assert not stand_ins.install()
     assert len(sys.meta_path) == before + 1
+
+
+def test_wrong_scale_raises_as_in_scipy(stand_ins):
+    stats = stand_ins._stand_ins["scipy.stats"]
+    for kind in (stats.norm, stats.uniform):
+        with pytest.raises(ValueError):
+            kind(loc = 0, scale = -1)
 
 
 def test_beta_and_normal_quantiles_are_scipys(stand_ins):
