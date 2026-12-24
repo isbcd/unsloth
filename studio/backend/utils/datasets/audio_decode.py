@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 from loggers import get_logger
 from utils.audio_resampler import AudioResampler
+from utils.code_integrity import smart_app_control_is_on
 
 logger = get_logger(__name__)
 
@@ -135,6 +136,53 @@ def _read_mono(source: Any, stream_index: Optional[int] = None) -> "tuple[Any, i
     return array, rate
 
 
+def _resample(array, rate: int, target: int):
+    """soxr, called as librosa.resample calls it, so with the same numbers. Without it, or where Smart App Control could refuse its library, torchaudio's filter in plain torch, then PyAV. None needs Numba, SciPy or scikit-learn. Kept identical to unsloth/import_fixes.py; a test holds the two together."""
+    import numpy as np
+
+    if not np.isfinite(array).all():
+        raise ValueError("the audio has samples that are not finite numbers")
+    length = int(np.ceil(len(array) * (float(target) / rate)))
+    out = None
+    if not smart_app_control_is_on():
+        try:
+            import soxr
+            out = soxr.resample(array, rate, target, quality = "soxr_hq")
+        except (ImportError, OSError):
+            pass
+    if out is None:
+        try:
+            import torch
+            from torchaudio.functional import resample
+
+            # The settings nearest to soxr's of those tried, and nearer than PyAV's.
+            out = resample(
+                torch.from_numpy(np.array(array)),
+                rate,
+                target,
+                lowpass_filter_width = 128,
+                rolloff = 0.97,
+                resampling_method = "sinc_interp_kaiser",
+            ).numpy()
+        except (ImportError, OSError):
+            pass
+    if out is None:
+        import av
+
+        frame = av.AudioFrame.from_ndarray(
+            np.ascontiguousarray(array, dtype = np.float32)[np.newaxis, :],
+            format = "flt",
+            layout = "mono",
+        )
+        frame.sample_rate = rate
+        resampler = AudioResampler(av, format = "flt", layout = "mono", rate = target)
+        chunks = [chunk.to_ndarray().reshape(-1) for chunk in resampler.resample(frame)]
+        chunks += [chunk.to_ndarray().reshape(-1) for chunk in resampler.resample(None)]
+        out = np.concatenate(chunks)
+    out = np.pad(out[:length], (0, max(0, length - len(out))))
+    return np.asarray(out, dtype = array.dtype)
+
+
 def _decode_with_soundfile(
     self,
     value: dict,
@@ -170,8 +218,7 @@ def _decode_with_soundfile(
     array, sampling_rate = _read_mono(source, getattr(self, "stream_index", None))
     target = self.sampling_rate
     if target and sampling_rate != target:
-        import librosa
-        array = librosa.resample(array, orig_sr = sampling_rate, target_sr = target)
+        array = _resample(array, sampling_rate, target)
         sampling_rate = target
     return {"path": path, "array": array, "sampling_rate": sampling_rate}
 
@@ -214,15 +261,7 @@ def _torchcodec_would_only_be_refused() -> bool:
     Windows notification. Keep identical to unsloth/import_fixes.py, which this process never imports."""
     if sys.platform != "win32" or "torchcodec" in sys.modules:
         return False
-    try:
-        import winreg
-        key = r"SYSTEM\CurrentControlSet\Control\CI\Policy"
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as policy:
-            if winreg.QueryValueEx(policy, "VerifiedAndReputablePolicyState")[0] != 1:
-                return False
-    except OSError:
-        return False
-    return not _ffmpeg_on_path()
+    return smart_app_control_is_on() and not _ffmpeg_on_path()
 
 
 def _ffmpeg_on_path() -> bool:
@@ -274,9 +313,10 @@ def ensure_audio_decoding() -> bool:
     if _installed:
         return True
     try:
-        # librosa too: every trainer path casts to a target rate, so a decoder that cannot resample would raise from inside `datasets` exactly where this returns False.
-        import librosa  # noqa: F401
+        # A resampler too: every trainer path casts to a target rate, so a decoder that cannot resample would raise from inside `datasets` exactly where this returns False.
+        import numpy as np
         import soundfile  # noqa: F401
+        _resample(np.zeros(16, dtype = np.float32), 8000, 16000)
     except (ImportError, OSError) as exc:
         logger.warning("No usable audio decoder: torchcodec is broken and %s", exc)
         return False
